@@ -29,6 +29,36 @@ function hace(d) {
   const days = Math.floor(h / 24);
   return days === 1 ? 'Hace 1 día' : `Hace ${days} días`;
 }
+// Reels: se leen en el servidor para que las portadas salgan ya en el HTML
+// y la isla pueda precargar el primer reel apenas abre la página.
+function mediaReel(path) {
+  if (!path) return null;
+  if (path.startsWith('/media/')) return path;
+  if (/^https?:\/\//.test(path)) return path;
+  return `/media/reels/${path}`;
+}
+let reelsIniciales = null;
+try {
+  const { data: reelRows, error: reelErr } = await client
+    .from('reels')
+    .select('id,titulo,video_path,video_url,imagen_url')
+    .eq('publicado', true)
+    .order('created_at', { ascending: false });
+  if (!reelErr && reelRows) {
+    reelsIniciales = reelRows.map(r => ({
+      id: r.id,
+      titulo: r.titulo,
+      video_url: mediaReel(r.video_path || r.video_url),
+      imagen_url: mediaReel(r.imagen_url)
+    }));
+  }
+} catch (e) {
+  reelsIniciales = null; // la isla pedirá /api/reels por su cuenta
+}
+const primerReel = reelsIniciales && reelsIniciales[0];
+const primeraPortada = primerReel && primerReel.imagen_url;
+const primerReelEsHls = !!(primerReel && primerReel.video_url && primerReel.video_url.includes('.m3u8'));
+
 function foto(n) {
   const u = n?.imagen_url || '';
   if (!u || /(instagram|facebook|twitter|x)\.com/i.test(u)) return '';
@@ -37,6 +67,8 @@ function foto(n) {
 }
 ---
 <Layout title="A Todo Control | Veeduría ciudadana y control político" description="Medio de veeduría ciudadana y control político." url="https://atodocontrol.co/">
+  {primeraPortada && <link slot="head" rel="preload" as="image" href={primeraPortada} fetchpriority="high" />}
+  {primerReelEsHls && <link slot="head" rel="preconnect" href="https://cdn.jsdelivr.net" />}
   <div class="feed">
     {featured && (
       <a class="hero" href={`/noticia/${featured.id}`}>
@@ -81,7 +113,7 @@ function foto(n) {
     <section class="reels-section">
       <h2 class="reels-title">Opinión en formato vertical</h2>
       <p class="reels-subtitle">Reels</p>
-      <Reels client:visible />
+      <Reels client:load initialReels={reelsIniciales} />
     </section>
   </div>
 
