@@ -12,9 +12,9 @@
   let videoEl;
   let playBtnEl;
   let posterEl;
+  let capa;
   let reels = [];
   let idx = 0;
-  let hls = null;
   const preloadedImages = {};
   let touchStartY = 0;
   let touchEndY = 0;
@@ -23,8 +23,19 @@
   // Reel que se está viendo (cambia al deslizar; `id` solo es el inicial)
   $: reelIdActual = (reels[idx] && reels[idx].id) || id;
 
+  // Reserva de videos: el actual + como máximo el siguiente y el anterior
+  const pool = new Map(); // reelId -> { el, hls, url, nivel }
+  const BUFFER_PRECARGA = 6;   // segundos del vecino, luego se detiene la descarga
+  const BUFFER_REPRODUCIR = 15;
+  let gen = 0;                 // evita que un cambio viejo pise al actual
+  let precargaTimer = null;
+
   function isHls(url) {
     return url && url.includes('.m3u8');
+  }
+
+  function fuente(r) {
+    return (r && (r.hls_url || r.video_url)) || '';
   }
 
   function preloadImage(url) {
@@ -34,45 +45,190 @@
     preloadedImages[url] = img;
   }
 
-  function destroyHls() {
-    if (hls) {
-      hls.destroy();
-      hls = null;
+  function soloPortadas() {
+    try {
+      const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+      if (!c) return false;
+      return !!c.saveData || /(^|-)2g$/.test(c.effectiveType || '');
+    } catch (e) {
+      return false;
     }
   }
 
   async function loadHlsJs() {
     if (window.Hls) return;
-    await new Promise((resolve, reject) => {
-      const s = document.createElement('script');
-      s.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js';
-      s.onload = resolve;
-      s.onerror = reject;
-      document.head.appendChild(s);
-    });
+    if (!window.__hlsJsPromise) {
+      window.__hlsJsPromise = new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js';
+        s.onload = resolve;
+        s.onerror = reject;
+        document.head.appendChild(s);
+      });
+    }
+    await window.__hlsJsPromise;
   }
 
-  async function attachSource(url) {
-    if (!videoEl || !url) return;
-    destroyHls();
-    videoEl.removeAttribute('src');
-    videoEl.load();
+  function crearVideo(poster) {
+    const v = document.createElement('video');
+    v.playsInline = true;
+    v.setAttribute('playsinline', '');
+    v.setAttribute('webkit-playsinline', '');
+    v.loop = true;
+    v.muted = true;
+    v.preload = 'auto';
+    if (poster) v.poster = poster;
+    v.className = 'reel-vid';
+    if (capa) capa.appendChild(v);
+    return v;
+  }
 
-    if (isHls(url)) {
-      await loadHlsJs();
-      if (window.Hls && window.Hls.isSupported()) {
-        hls = new window.Hls({ maxBufferLength: 15, maxMaxBufferLength: 30 });
-        hls.loadSource(url);
-        hls.attachMedia(videoEl);
-        hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
-          if (sonidoActivado) videoEl.play().catch(() => {});
-        });
-      } else if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
-        videoEl.src = url;
+  function liberar(reelId) {
+    const s = pool.get(reelId);
+    if (!s) return;
+    try { if (s.hls) s.hls.destroy(); } catch (e) {}
+    try {
+      s.el.pause();
+      s.el.removeAttribute('src');
+      s.el.load();
+      s.el.remove();
+    } catch (e) {}
+    pool.delete(reelId);
+  }
+
+  function liberarTodos() {
+    for (const id of [...pool.keys()]) liberar(id);
+  }
+
+  function limitarPrecarga(s) {
+    if (!s || !s.hls || !window.Hls || s.limiteOn) return;
+    s.limiteOn = true;
+    const check = () => {
+      if (!s.hls || s.nivel === 2) return;
+      try {
+        const b = s.el.buffered;
+        let dur = 0;
+        for (let i = 0; i < b.length; i++) dur += b.end(i) - b.start(i);
+        if (dur >= BUFFER_PRECARGA - 0.25) s.hls.stopLoad();
+      } catch (e) {}
+    };
+    s.hls.on(window.Hls.Events.FRAG_LOADED, check);
+    s.hls.on(window.Hls.Events.BUFFER_APPENDED, check);
+  }
+
+  // nivel 1 = precarga (pocos segundos), 2 = reproducir
+  async function asegurar(reel, nivel) {
+    if (!reel || !capa) return null;
+    const url = fuente(reel);
+    if (!url) return null;
+    let s = pool.get(reel.id);
+    if (!s) {
+      s = { el: crearVideo(reel.imagen_url || ''), hls: null, url, nivel: 0 };
+      pool.set(reel.id, s);
+      if (isHls(url)) {
+        await loadHlsJs();
+        if (!pool.has(reel.id)) return null;
+        if (window.Hls && window.Hls.isSupported()) {
+          s.hls = new window.Hls({
+            maxBufferLength: nivel === 2 ? BUFFER_REPRODUCIR : BUFFER_PRECARGA,
+            maxMaxBufferLength: nivel === 2 ? 30 : 10,
+            autoStartLoad: true
+          });
+          s.hls.loadSource(url);
+          s.hls.attachMedia(s.el);
+        } else if (s.el.canPlayType('application/vnd.apple.mpegurl')) {
+          s.el.src = url;
+        }
+      } else {
+        s.el.src = url;
       }
-    } else {
-      videoEl.src = url;
     }
+
+    if (!pool.has(reel.id)) return null;
+    s.nivel = nivel;
+    if (s.hls) {
+      s.hls.config.maxBufferLength = nivel === 2 ? BUFFER_REPRODUCIR : BUFFER_PRECARGA;
+      s.hls.config.maxMaxBufferLength = nivel === 2 ? 30 : 10;
+      if (nivel === 2) s.hls.startLoad();
+      else limitarPrecarga(s);
+    }
+    return s;
+  }
+
+  function activar(reel) {
+    const activo = reel && pool.get(reel.id);
+    for (const [id, s] of pool) {
+      const on = id === (reel && reel.id);
+      s.el.classList.toggle('activo', on);
+      if (!on) {
+        s.el.pause();
+        s.el.muted = true;
+      }
+    }
+    videoEl = activo ? activo.el : null;
+    if (!videoEl) return;
+
+    if (sonidoActivado) {
+      videoEl.muted = false;
+      videoEl.volume = 1;
+      const p = videoEl.play();
+      if (p && p.catch) p.catch(() => {});
+      if (playBtnEl) playBtnEl.style.display = 'none';
+      const ocultar = () => { if (posterEl) posterEl.style.opacity = '0'; };
+      if (videoEl.readyState >= 2) ocultar();
+      else videoEl.addEventListener('playing', ocultar, { once: true });
+    } else {
+      videoEl.muted = true;
+      videoEl.pause();
+      if (playBtnEl) playBtnEl.style.display = 'flex';
+    }
+  }
+
+  function vecinosDe(i) {
+    const n = reels.length;
+    if (n < 2) return { next: null, prev: null };
+    const next = reels[(i + 1) % n];
+    const prev = reels[(i - 1 + n) % n];
+    return { next, prev: prev && next && prev.id === next.id ? null : prev };
+  }
+
+  async function precargarVecinos() {
+    if (soloPortadas()) return;
+    const { next, prev } = vecinosDe(idx);
+    const keep = new Set();
+    if (reels[idx]) keep.add(reels[idx].id);
+    if (next) {
+      if (next.imagen_url) preloadImage(next.imagen_url);
+      await asegurar(next, 1);
+      keep.add(next.id);
+    }
+    if (prev) {
+      if (prev.imagen_url) preloadImage(prev.imagen_url);
+      await asegurar(prev, 1);
+      keep.add(prev.id);
+    }
+    for (const id of [...pool.keys()]) {
+      if (!keep.has(id)) liberar(id);
+    }
+  }
+
+  function programarPrecarga() {
+    if (precargaTimer) clearTimeout(precargaTimer);
+    const v = videoEl;
+    const arrancar = () => {
+      precargaTimer = setTimeout(() => { precargarVecinos().catch(() => {}); }, 280);
+    };
+    if (v && !v.paused && v.readyState >= 2) {
+      arrancar();
+      return;
+    }
+    if (v) {
+      if (v._onPlayingPrecarga) v.removeEventListener('playing', v._onPlayingPrecarga);
+      v._onPlayingPrecarga = () => { v._onPlayingPrecarga = null; arrancar(); };
+      v.addEventListener('playing', v._onPlayingPrecarga, { once: true });
+    }
+    // Si el usuario aún no da play, no esperamos para siempre: arranca a los 700 ms
+    precargaTimer = setTimeout(() => { precargarVecinos().catch(() => {}); }, 700);
   }
 
   async function cargar() {
@@ -90,6 +246,7 @@
     const len = reels.length;
     idx = ((i % len) + len) % len;
     const r = reels[idx];
+    const g = ++gen;
     titulo = r.titulo || '';
     descripcion = r.descripcion || '';
     imagenUrl = r.imagen_url || '';
@@ -100,25 +257,11 @@
       posterEl.style.opacity = '1';
     }
 
-    const src = r.hls_url || r.video_url || '';
-    await attachSource(src);
-    if (videoEl) videoEl.poster = imagenUrl;
-
-    if (sonidoActivado && videoEl) {
-      videoEl.muted = false;
-      videoEl.volume = 1;
-      videoEl.play().catch(() => {});
-      if (playBtnEl) playBtnEl.style.display = 'none';
-    } else if (videoEl) {
-      videoEl.muted = true;
-      videoEl.pause();
-      if (playBtnEl) playBtnEl.style.display = 'flex';
-    }
-
-    const next = reels[(idx + 1) % len];
-    const prev = reels[(idx - 1 + len) % len];
-    if (next?.imagen_url) preloadImage(next.imagen_url);
-    if (prev?.imagen_url) preloadImage(prev.imagen_url);
+    const s = await asegurar(r, 2);
+    if (g !== gen) return;
+    if (s && imagenUrl) s.el.poster = imagenUrl;
+    activar(r);
+    programarPrecarga();
   }
 
   function next() { mostrar(idx + 1); }
@@ -138,13 +281,15 @@
   }
 
   function play() {
-    if (!videoEl) return;
+    const v = videoEl;
+    if (!v) return;
     sonidoActivado = true;
-    videoEl.muted = false;
-    videoEl.volume = 1;
-    videoEl.play();
+    v.muted = false;
+    v.volume = 1;
+    v.play();
     if (playBtnEl) playBtnEl.style.display = 'none';
     if (posterEl) posterEl.style.opacity = '0';
+    programarPrecarga();
   }
 
   let avisoCompartir = '';
@@ -198,7 +343,8 @@
 
   onDestroy(() => {
     if (avisoTimer) clearTimeout(avisoTimer);
-    destroyHls();
+    if (precargaTimer) clearTimeout(precargaTimer);
+    liberarTodos();
   });
 </script>
 
@@ -206,7 +352,7 @@
   {#if imagenUrl}
     <img bind:this={posterEl} class="reel-poster-bg" src={imagenUrl} alt="" />
   {/if}
-  <video bind:this={videoEl} playsinline loop preload="auto" muted poster={imagenUrl}></video>
+  <div class="reel-vids" bind:this={capa}></div>
   <button bind:this={playBtnEl} class="play-btn" on:click={play}>▶</button>
 
   <div class="reel-bottom">
@@ -264,7 +410,17 @@
     z-index: 1;
     transition: opacity .3s;
   }
-  video { width: 100%; height: 100%; object-fit: cover; position: relative; z-index: 2; }
+  .reel-vids { position: absolute; inset: 0; z-index: 2; }
+  .reel-vids :global(.reel-vid) {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .reel-vids :global(.reel-vid.activo) { opacity: 1; }
   .play-btn {
     position: absolute;
     top: 50%;
