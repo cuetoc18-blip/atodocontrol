@@ -12,9 +12,14 @@
   let videoEl;
   let playBtnEl;
   let posterEl;
-  let capa;
   let reels = [];
   let idx = 0;
+  let hls = null;
+  let gen = 0;        // número de cambio de reel: evita que un deslizamiento viejo pise al actual
+  let attachTok = 0;  // idem para attachSource
+  let warmTimer = null;
+  const warmed = new Set();       // reels ya calentados (no repetir)
+  const warming = new Map();      // reelId -> AbortController
   const preloadedImages = {};
   let touchStartY = 0;
   let touchEndY = 0;
@@ -23,19 +28,8 @@
   // Reel que se está viendo (cambia al deslizar; `id` solo es el inicial)
   $: reelIdActual = (reels[idx] && reels[idx].id) || id;
 
-  // Reserva de videos: el actual + como máximo el siguiente y el anterior
-  const pool = new Map(); // reelId -> { el, hls, url, nivel }
-  const BUFFER_PRECARGA = 6;   // segundos del vecino, luego se detiene la descarga
-  const BUFFER_REPRODUCIR = 15;
-  let gen = 0;                 // evita que un cambio viejo pise al actual
-  let precargaTimer = null;
-
   function isHls(url) {
     return url && url.includes('.m3u8');
-  }
-
-  function fuente(r) {
-    return (r && (r.hls_url || r.video_url)) || '';
   }
 
   function preloadImage(url) {
@@ -44,6 +38,59 @@
     img.src = url;
     preloadedImages[url] = img;
   }
+
+  function destroyHls() {
+    if (hls) {
+      hls.destroy();
+      hls = null;
+    }
+  }
+
+  async function loadHlsJs() {
+    if (window.Hls) return;
+    if (!window.__hlsJsPromise) {
+      window.__hlsJsPromise = new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js';
+        s.onload = resolve;
+        s.onerror = () => { window.__hlsJsPromise = null; reject(new Error('hls.js')); };
+        document.head.appendChild(s);
+      });
+    }
+    await window.__hlsJsPromise;
+  }
+
+  async function attachSource(url) {
+    if (!videoEl || !url) return;
+    const tok = ++attachTok;
+    destroyHls();
+    videoEl.removeAttribute('src');
+    videoEl.load();
+
+    if (isHls(url)) {
+      try { await loadHlsJs(); } catch (e) {}
+      if (tok !== attachTok) return; // llegó otro reel mientras cargaba hls.js
+      if (window.Hls && window.Hls.isSupported()) {
+        hls = new window.Hls({ maxBufferLength: 15, maxMaxBufferLength: 30 });
+        hls.loadSource(url);
+        hls.attachMedia(videoEl);
+        hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+          if (sonidoActivado) videoEl.play().catch(() => {});
+        });
+      } else if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
+        videoEl.src = url;
+      }
+    } else {
+      videoEl.src = url;
+    }
+  }
+
+  // ---- Precarga (calentamiento) ----
+  // NO se crean videos extra ni se reutilizan elementos: siempre se reproduce
+  // en el mismo <video> de arriba. Solo se descargan en segundo plano el
+  // manifiesto y los primeros segmentos del reel siguiente y del anterior
+  // para que queden en la caché HTTP del navegador (hls.js los toma de ahí).
+  const WARM_SEGMENTOS = 2;
 
   function soloPortadas() {
     try {
@@ -55,180 +102,82 @@
     }
   }
 
-  async function loadHlsJs() {
-    if (window.Hls) return;
-    if (!window.__hlsJsPromise) {
-      window.__hlsJsPromise = new Promise((resolve, reject) => {
-        const s = document.createElement('script');
-        s.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js';
-        s.onload = resolve;
-        s.onerror = reject;
-        document.head.appendChild(s);
-      });
-    }
-    await window.__hlsJsPromise;
+  function absUrl(base, ref) {
+    try { return new URL(ref, new URL(base, location.href)).href; } catch (e) { return ''; }
   }
 
-  function crearVideo(poster) {
-    const v = document.createElement('video');
-    v.playsInline = true;
-    v.setAttribute('playsinline', '');
-    v.setAttribute('webkit-playsinline', '');
-    v.loop = true;
-    v.muted = true;
-    v.preload = 'auto';
-    if (poster) v.poster = poster;
-    v.className = 'reel-vid';
-    if (capa) capa.appendChild(v);
-    return v;
+  async function descargar(url, signal) {
+    const r = await fetch(url, { signal });
+    if (!r.ok) throw new Error('http ' + r.status);
+    return r;
   }
 
-  function liberar(reelId) {
-    const s = pool.get(reelId);
-    if (!s) return;
-    try { if (s.hls) s.hls.destroy(); } catch (e) {}
+  async function calentar(reel) {
+    const url = reel && (reel.hls_url || reel.video_url);
+    if (!reel || !isHls(url) || warmed.has(reel.id) || warming.has(reel.id)) return;
+    const ctl = new AbortController();
+    warming.set(reel.id, ctl);
     try {
-      s.el.pause();
-      s.el.removeAttribute('src');
-      s.el.load();
-      s.el.remove();
-    } catch (e) {}
-    pool.delete(reelId);
-  }
-
-  function liberarTodos() {
-    for (const id of [...pool.keys()]) liberar(id);
-  }
-
-  function limitarPrecarga(s) {
-    if (!s || !s.hls || !window.Hls || s.limiteOn) return;
-    s.limiteOn = true;
-    const check = () => {
-      if (!s.hls || s.nivel === 2) return;
-      try {
-        const b = s.el.buffered;
-        let dur = 0;
-        for (let i = 0; i < b.length; i++) dur += b.end(i) - b.start(i);
-        if (dur >= BUFFER_PRECARGA - 0.25) s.hls.stopLoad();
-      } catch (e) {}
-    };
-    s.hls.on(window.Hls.Events.FRAG_LOADED, check);
-    s.hls.on(window.Hls.Events.BUFFER_APPENDED, check);
-  }
-
-  // nivel 1 = precarga (pocos segundos), 2 = reproducir
-  async function asegurar(reel, nivel) {
-    if (!reel || !capa) return null;
-    const url = fuente(reel);
-    if (!url) return null;
-    let s = pool.get(reel.id);
-    if (!s) {
-      s = { el: crearVideo(reel.imagen_url || ''), hls: null, url, nivel: 0 };
-      pool.set(reel.id, s);
-      if (isHls(url)) {
-        await loadHlsJs();
-        if (!pool.has(reel.id)) return null;
-        if (window.Hls && window.Hls.isSupported()) {
-          s.hls = new window.Hls({
-            maxBufferLength: nivel === 2 ? BUFFER_REPRODUCIR : BUFFER_PRECARGA,
-            maxMaxBufferLength: nivel === 2 ? 30 : 10,
-            autoStartLoad: true
-          });
-          s.hls.loadSource(url);
-          s.hls.attachMedia(s.el);
-        } else if (s.el.canPlayType('application/vnd.apple.mpegurl')) {
-          s.el.src = url;
-        }
-      } else {
-        s.el.src = url;
+      let playlistUrl = absUrl(url, url);
+      let texto = await (await descargar(playlistUrl, ctl.signal)).text();
+      // lista maestra: calentar la primera variante (la que hls.js usa al iniciar)
+      if (/#EXT-X-STREAM-INF/.test(texto)) {
+        const lineas = texto.split(/\r?\n/);
+        const k = lineas.findIndex(l => l.startsWith('#EXT-X-STREAM-INF'));
+        const ref = lineas.slice(k + 1).find(l => l && !l.startsWith('#'));
+        if (!ref) throw new Error('sin variantes');
+        playlistUrl = absUrl(playlistUrl, ref.trim());
+        texto = await (await descargar(playlistUrl, ctl.signal)).text();
       }
-    }
-
-    if (!pool.has(reel.id)) return null;
-    s.nivel = nivel;
-    if (s.hls) {
-      s.hls.config.maxBufferLength = nivel === 2 ? BUFFER_REPRODUCIR : BUFFER_PRECARGA;
-      s.hls.config.maxMaxBufferLength = nivel === 2 ? 30 : 10;
-      if (nivel === 2) s.hls.startLoad();
-      else limitarPrecarga(s);
-    }
-    return s;
-  }
-
-  function activar(reel) {
-    const activo = reel && pool.get(reel.id);
-    for (const [id, s] of pool) {
-      const on = id === (reel && reel.id);
-      s.el.classList.toggle('activo', on);
-      if (!on) {
-        s.el.pause();
-        s.el.muted = true;
+      const segs = texto.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+      for (const s of segs.slice(0, WARM_SEGMENTOS)) {
+        const r = await descargar(absUrl(playlistUrl, s), ctl.signal);
+        await r.arrayBuffer();
       }
-    }
-    videoEl = activo ? activo.el : null;
-    if (!videoEl) return;
-
-    if (sonidoActivado) {
-      videoEl.muted = false;
-      videoEl.volume = 1;
-      const p = videoEl.play();
-      if (p && p.catch) p.catch(() => {});
-      if (playBtnEl) playBtnEl.style.display = 'none';
-      const ocultar = () => { if (posterEl) posterEl.style.opacity = '0'; };
-      if (videoEl.readyState >= 2) ocultar();
-      else videoEl.addEventListener('playing', ocultar, { once: true });
-    } else {
-      videoEl.muted = true;
-      videoEl.pause();
-      if (playBtnEl) playBtnEl.style.display = 'flex';
+      warmed.add(reel.id);
+    } catch (e) {
+      // abortado o fallo de red: no pasa nada, el reel cargará normal al llegar
+    } finally {
+      warming.delete(reel.id);
     }
   }
 
-  function vecinosDe(i) {
-    const n = reels.length;
-    if (n < 2) return { next: null, prev: null };
-    const next = reels[(i + 1) % n];
-    const prev = reels[(i - 1 + n) % n];
-    return { next, prev: prev && next && prev.id === next.id ? null : prev };
-  }
-
-  async function precargarVecinos() {
-    if (soloPortadas()) return;
-    const { next, prev } = vecinosDe(idx);
-    const keep = new Set();
-    if (reels[idx]) keep.add(reels[idx].id);
-    if (next) {
-      if (next.imagen_url) preloadImage(next.imagen_url);
-      await asegurar(next, 1);
-      keep.add(next.id);
-    }
-    if (prev) {
-      if (prev.imagen_url) preloadImage(prev.imagen_url);
-      await asegurar(prev, 1);
-      keep.add(prev.id);
-    }
-    for (const id of [...pool.keys()]) {
-      if (!keep.has(id)) liberar(id);
+  function cancelarCalentamiento(exceptoId) {
+    for (const [rid, ctl] of warming) {
+      if (rid !== exceptoId) ctl.abort();
     }
   }
 
   function programarPrecarga() {
-    if (precargaTimer) clearTimeout(precargaTimer);
+    if (warmTimer) clearTimeout(warmTimer);
+    const len = reels.length;
+    if (len < 2) return;
+    const actual = idx;
     const v = videoEl;
-    const arrancar = () => {
-      precargaTimer = setTimeout(() => { precargarVecinos().catch(() => {}); }, 280);
+    let hecho = false;
+    const lanzar = async () => {
+      if (hecho) return;
+      hecho = true;
+      if (v) v.removeEventListener('playing', lanzar);
+      if (warmTimer) clearTimeout(warmTimer);
+      if (actual !== idx || soloPortadas() || document.hidden) return;
+      const sig = reels[(actual + 1) % len];
+      const ant = reels[(actual - 1 + len) % len];
+      if (sig && sig.imagen_url) preloadImage(sig.imagen_url);
+      if (ant && ant.imagen_url) preloadImage(ant.imagen_url);
+      // primero el siguiente, luego el anterior (uno a la vez)
+      await calentar(sig);
+      if (actual !== idx) return;
+      if (ant && (!sig || ant.id !== sig.id)) await calentar(ant);
     };
-    if (v && !v.paused && v.readyState >= 2) {
-      arrancar();
-      return;
+    // Esperar a que el reel actual esté sonando para no competir por ancho de banda;
+    // si tarda demasiado (o aún no dieron play), arrancar igual a los 1.5 s.
+    if (v && !v.paused && v.readyState >= 3) {
+      warmTimer = setTimeout(lanzar, 250);
+    } else {
+      if (v) v.addEventListener('playing', lanzar, { once: true });
+      warmTimer = setTimeout(lanzar, 1500);
     }
-    if (v) {
-      if (v._onPlayingPrecarga) v.removeEventListener('playing', v._onPlayingPrecarga);
-      v._onPlayingPrecarga = () => { v._onPlayingPrecarga = null; arrancar(); };
-      v.addEventListener('playing', v._onPlayingPrecarga, { once: true });
-    }
-    // Si el usuario aún no da play, no esperamos para siempre: arranca a los 700 ms
-    precargaTimer = setTimeout(() => { precargarVecinos().catch(() => {}); }, 700);
   }
 
   async function cargar() {
@@ -247,6 +196,7 @@
     idx = ((i % len) + len) % len;
     const r = reels[idx];
     const g = ++gen;
+    cancelarCalentamiento(r.id);
     titulo = r.titulo || '';
     descripcion = r.descripcion || '';
     imagenUrl = r.imagen_url || '';
@@ -257,10 +207,26 @@
       posterEl.style.opacity = '1';
     }
 
-    const s = await asegurar(r, 2);
-    if (g !== gen) return;
-    if (s && imagenUrl) s.el.poster = imagenUrl;
-    activar(r);
+    const src = r.hls_url || r.video_url || '';
+    await attachSource(src);
+    if (g !== gen) return; // el usuario ya deslizó a otro reel
+    if (videoEl) videoEl.poster = imagenUrl;
+
+    if (sonidoActivado && videoEl) {
+      videoEl.muted = false;
+      videoEl.volume = 1;
+      videoEl.play().catch(() => {});
+      if (playBtnEl) playBtnEl.style.display = 'none';
+    } else if (videoEl) {
+      videoEl.muted = true;
+      videoEl.pause();
+      if (playBtnEl) playBtnEl.style.display = 'flex';
+    }
+
+    const next = reels[(idx + 1) % len];
+    const prev = reels[(idx - 1 + len) % len];
+    if (next?.imagen_url) preloadImage(next.imagen_url);
+    if (prev?.imagen_url) preloadImage(prev.imagen_url);
     programarPrecarga();
   }
 
@@ -281,12 +247,11 @@
   }
 
   function play() {
-    const v = videoEl;
-    if (!v) return;
+    if (!videoEl) return;
     sonidoActivado = true;
-    v.muted = false;
-    v.volume = 1;
-    v.play();
+    videoEl.muted = false;
+    videoEl.volume = 1;
+    videoEl.play();
     if (playBtnEl) playBtnEl.style.display = 'none';
     if (posterEl) posterEl.style.opacity = '0';
     programarPrecarga();
@@ -343,8 +308,9 @@
 
   onDestroy(() => {
     if (avisoTimer) clearTimeout(avisoTimer);
-    if (precargaTimer) clearTimeout(precargaTimer);
-    liberarTodos();
+    if (warmTimer) clearTimeout(warmTimer);
+    cancelarCalentamiento(null);
+    destroyHls();
   });
 </script>
 
@@ -352,7 +318,7 @@
   {#if imagenUrl}
     <img bind:this={posterEl} class="reel-poster-bg" src={imagenUrl} alt="" />
   {/if}
-  <div class="reel-vids" bind:this={capa}></div>
+  <video bind:this={videoEl} playsinline loop preload="auto" muted poster={imagenUrl}></video>
   <button bind:this={playBtnEl} class="play-btn" on:click={play}>▶</button>
 
   <div class="reel-bottom">
@@ -410,17 +376,7 @@
     z-index: 1;
     transition: opacity .3s;
   }
-  .reel-vids { position: absolute; inset: 0; z-index: 2; }
-  .reel-vids :global(.reel-vid) {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    opacity: 0;
-    pointer-events: none;
-  }
-  .reel-vids :global(.reel-vid.activo) { opacity: 1; }
+  video { width: 100%; height: 100%; object-fit: cover; position: relative; z-index: 2; }
   .play-btn {
     position: absolute;
     top: 50%;
