@@ -147,12 +147,59 @@
     if (posterEl) posterEl.style.opacity = '0';
   }
 
+  let avisoCompartir = '';
+  let avisoTimer = null;
+
+  function detener(e) {
+    e.stopPropagation();
+  }
+
+  function mostrarAviso(msg) {
+    avisoCompartir = msg;
+    if (avisoTimer) clearTimeout(avisoTimer);
+    avisoTimer = setTimeout(() => { avisoCompartir = ''; }, 2200);
+  }
+
+  async function compartir(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    const r = reels[idx] || {};
+    const rid = r.id || id;
+    if (!rid) return;
+    const url = 'https://atodocontrol.co/reel/' + rid;
+    const title = (r.titulo || titulo || 'A Todo Control').trim();
+    const text = ((r.descripcion || descripcion || title) || '').trim();
+
+    if (typeof navigator.share === 'function') {
+      try {
+        await navigator.share({ title, text, url });
+        return;
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+      }
+    }
+
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(url);
+        mostrarAviso('Enlace copiado');
+        return;
+      }
+    } catch (err) {}
+
+    const wa = 'https://wa.me/?text=' + encodeURIComponent((title ? title + '\n' : '') + url);
+    window.open(wa, '_blank', 'noopener');
+  }
+
   onMount(() => {
     if (imagenUrl) preloadImage(imagenUrl);
     cargar();
   });
 
-  onDestroy(() => destroyHls());
+  onDestroy(() => {
+    if (avisoTimer) clearTimeout(avisoTimer);
+    destroyHls();
+  });
 </script>
 
 <div class="reel-box" class:desc-abierta={descExpandida} on:touchstart={onTouchStart} on:touchend={onTouchEnd}>
@@ -179,10 +226,30 @@
   </div>
 
   <div class="reel-acciones">
-    {#key reelIdActual}<BotonMeGusta reelId={reelIdActual} size="lg" />{/key}
-    <button class="reel-comment">💬</button>
-    <button class="reel-share">↗</button>
+    {#key reelIdActual}<BotonMeGusta reelId={reelIdActual} size="lg" variante="columna" />{/key}
+    <button
+      type="button"
+      class="reel-share"
+      aria-label="Compartir"
+      on:click={compartir}
+      on:touchstart={detener}
+      on:touchend={detener}
+      on:mousedown={detener}
+      on:mouseup={detener}
+      on:pointerdown={detener}
+    >
+      <svg class="reel-share-ico" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M4 12v7a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+        <path d="M16 8l-4-6-4 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+        <path d="M12 2v13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+      </svg>
+      <span>Compartir</span>
+    </button>
   </div>
+
+  {#if avisoCompartir}
+    <div class="reel-toast" role="status">{avisoCompartir}</div>
+  {/if}
 </div>
 
 <style>
@@ -221,7 +288,7 @@
     position: absolute;
     bottom: 0;
     left: 0;
-    right: 0;
+    right: 72px;
     padding: 16px;
     background: linear-gradient(transparent, rgba(0,0,0,.7));
     color: #fff;
@@ -235,19 +302,56 @@
   .reel-desc { font-size: 13px; opacity: .9; }
   .reel-acciones {
     position: absolute;
-    right: 12px;
-    bottom: 80px;
+    right: 10px;
+    bottom: 96px;
     display: flex;
     flex-direction: column;
-    align-items: flex-end;
-    gap: 16px;
+    align-items: center;
+    gap: 18px;
     z-index: 6;
   }
-  .reel-acciones button {
+  .reel-share {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
     background: none;
     border: none;
     color: #fff;
-    font-size: 24px;
     cursor: pointer;
+    padding: 0;
+    min-width: 44px;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+    filter: drop-shadow(0 1px 3px rgba(0,0,0,.55));
+  }
+  .reel-share-ico {
+    width: 32px;
+    height: 32px;
+  }
+  .reel-share span {
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
+    letter-spacing: .02em;
+    text-shadow: 0 1px 4px rgba(0,0,0,.7);
+  }
+  .reel-share:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+  .reel-toast {
+    position: absolute;
+    left: 50%;
+    bottom: 28px;
+    transform: translateX(-50%);
+    background: rgba(0,0,0,.82);
+    color: #fff;
+    font-size: 14px;
+    font-weight: 600;
+    padding: 8px 16px;
+    border-radius: 999px;
+    z-index: 30;
+    pointer-events: none;
+    white-space: nowrap;
+    box-shadow: 0 2px 10px rgba(0,0,0,.4);
   }
 </style>

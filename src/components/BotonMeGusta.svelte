@@ -4,6 +4,7 @@
   //  initialCount  si se da, no se consulta el conteo al montar
   //  initialLiked  estado inicial (junto con initialCount)
   //  size          'sm' | 'md' | 'lg'
+  //  variante      'pastilla' (carrusel) | 'columna' (barra del reproductor)
   //  mostrarContador  muestra u oculta el número
   import { onMount } from 'svelte';
   import { obtenerEstado, fijarMeGusta, guardarSoloLocal } from '../lib/meGusta.js';
@@ -12,6 +13,7 @@
   export let initialCount = undefined;
   export let initialLiked = false;
   export let size = 'md';
+  export let variante = 'pastilla';
   export let mostrarContador = true;
 
   let count = initialCount === undefined ? 0 : initialCount;
@@ -97,7 +99,7 @@
 
 <button
   type="button"
-  class="mg mg-{size}"
+  class="mg mg-{size} mg-{variante}"
   class:activo={liked}
   class:error={aviso}
   aria-pressed={liked}
@@ -159,4 +161,34 @@
   @media (prefers-reduced-motion: reduce) {
     .mg-corazon.pop { animation: none; }
   }
+
+  /* Columna: mismo lenguaje visual que el botón de compartir (icono + cifra debajo) */
+  .mg-columna {
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    background: transparent;
+    border-radius: 0;
+    padding: 0;
+    min-width: 44px;
+    filter: drop-shadow(0 1px 3px rgba(0,0,0,.55));
+  }
+  .mg-columna .mg-corazon {
+    width: 32px;
+    height: 32px;
+    stroke-width: 1.8;
+  }
+  .mg-columna.mg-lg .mg-corazon {
+    width: 32px;
+    height: 32px;
+  }
+  .mg-columna .mg-n {
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1;
+    letter-spacing: .02em;
+    text-shadow: 0 1px 4px rgba(0,0,0,.7);
+  }
+  .mg-columna.error { background: transparent; filter: drop-shadow(0 0 6px rgba(190,18,60,.9)); }
 </style>
