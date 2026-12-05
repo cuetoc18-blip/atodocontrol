@@ -18,9 +18,15 @@ if (id) {
   reel = data;
 }
 
+function urlAbsoluta(path) {
+  if (!path) return 'https://atodocontrol.co/logo2.png';
+  if (/^https?:\/\//i.test(path)) return path;
+  if (path.startsWith('/')) return 'https://atodocontrol.co' + path;
+  return 'https://atodocontrol.co/media/reels/' + path;
+}
 const titulo = reel?.titulo || 'Reel | A Todo Control';
 const descripcion = reel?.descripcion || 'Mira este reel en A Todo Control';
-const imagen = reel?.imagen_url || 'https://atodocontrol.co/logo2.png';
+const imagen = urlAbsoluta(reel?.imagen_url);
 const url = `https://atodocontrol.co/reel/${id}`;
 ---
 <Layout title={titulo} description={descripcion} image={imagen} url={url}>
