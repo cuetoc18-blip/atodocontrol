@@ -1,5 +1,7 @@
 <script>
   import { onMount, onDestroy } from 'svelte';
+  import BotonMeGusta from './BotonMeGusta.svelte';
+  import DescripcionVerMas from './DescripcionVerMas.svelte';
 
   export let id;
   export let videoUrl = '';
@@ -17,8 +19,9 @@
   let touchStartY = 0;
   let touchEndY = 0;
   let sonidoActivado = false;
-  let likes = 0;
-  let liked = false;
+  let descExpandida = false;
+  // Reel que se está viendo (cambia al deslizar; `id` solo es el inicial)
+  $: reelIdActual = (reels[idx] && reels[idx].id) || id;
 
   function isHls(url) {
     return url && url.includes('.m3u8');
@@ -125,6 +128,7 @@
     touchStartY = e.changedTouches[0].screenY;
   }
   function onTouchEnd(e) {
+    if (descExpandida) return; // leyendo la descripción: no cambiar de reel
     touchEndY = e.changedTouches[0].screenY;
     const diff = touchStartY - touchEndY;
     if (Math.abs(diff) > 50) {
@@ -143,44 +147,15 @@
     if (posterEl) posterEl.style.opacity = '0';
   }
 
-  async function cargarLikes() {
-    if (!id) return;
-    try {
-      const res = await fetch('/api/reels-like?reel_id=' + id);
-      if (res.ok) {
-        const data = await res.json();
-        likes = data.likes || 0;
-        liked = data.liked || false;
-      }
-    } catch (e) {}
-  }
-
-  async function toggleLike() {
-    if (!id) return;
-    try {
-      const res = await fetch('/api/reels-like', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reel_id: id })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        likes = data.likes || 0;
-        liked = data.liked || false;
-      }
-    } catch (e) {}
-  }
-
   onMount(() => {
     if (imagenUrl) preloadImage(imagenUrl);
     cargar();
-    cargarLikes();
   });
 
   onDestroy(() => destroyHls());
 </script>
 
-<div class="reel-box" on:touchstart={onTouchStart} on:touchend={onTouchEnd}>
+<div class="reel-box" class:desc-abierta={descExpandida} on:touchstart={onTouchStart} on:touchend={onTouchEnd}>
   {#if imagenUrl}
     <img bind:this={posterEl} class="reel-poster-bg" src={imagenUrl} alt="" />
   {/if}
@@ -199,12 +174,12 @@
     </div>
     <div class="reel-texto">
       <div class="reel-titulo">{titulo}</div>
-      <div class="reel-desc">{descripcion}</div>
+      <div class="reel-desc"><DescripcionVerMas texto={descripcion} {titulo} bind:expandido={descExpandida} /></div>
     </div>
   </div>
 
   <div class="reel-acciones">
-    <button class="reel-like" on:click={toggleLike} style="color:{liked ? '#e11d48' : '#fff'}">♡ <span>{likes}</span></button>
+    {#key reelIdActual}<BotonMeGusta reelId={reelIdActual} size="lg" />{/key}
     <button class="reel-comment">💬</button>
     <button class="reel-share">↗</button>
   </div>
@@ -212,6 +187,7 @@
 
 <style>
   .reel-box { position: relative; height: 100%; width: 100%; background: #000; touch-action: pan-y; }
+  .reel-box.desc-abierta .reel-bottom { z-index: 20; }
   .reel-poster-bg {
     position: absolute;
     inset: 0;
@@ -263,6 +239,7 @@
     bottom: 80px;
     display: flex;
     flex-direction: column;
+    align-items: flex-end;
     gap: 16px;
     z-index: 6;
   }

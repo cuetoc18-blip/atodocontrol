@@ -1,5 +1,6 @@
 <script>
   import { onMount, onDestroy } from 'svelte';
+  import BotonMeGusta from './BotonMeGusta.svelte';
 
   // Si la página ya trae los reels (SSR) se usan de una vez; si no, se piden a /api/reels
   export let initialReels = null;
@@ -196,6 +197,7 @@
           {/if}
           <video muted playsinline loop preload="none" poster={i === 0 ? (reel.imagen_url || '') : ''} on:playing={(e) => e.currentTarget.classList.add('listo')}></video>
           <div class="reel-play">▶</div>
+          <div class="reel-like-pos"><BotonMeGusta reelId={reel.id} size="sm" /></div>
         </div>
         <p class="reel-title">{reel.titulo || ''}</p>
       </div>
@@ -272,6 +274,12 @@
     transform: translate(-50%, -50%);
     z-index: 3;
     pointer-events: none;
+  }
+  .reel-like-pos {
+    position: absolute;
+    right: 6px;
+    bottom: 6px;
+    z-index: 4;
   }
   .reel-title {
     margin: 10px 0 0;
